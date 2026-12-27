@@ -9,7 +9,46 @@ pkl = "latest"
 shellcheck = "0.11.0"
 zizmor = "1.33.1"
 uv = "latest"
+# Updates .github/workflows/actions.lock along with the actions.
+gh-actions-lock = "latest"
 "pipx:pyflakes" = "4.0.3"
+
+# Update pull requests, opened by .github/workflows/dependency-updates.yaml.
+[upgrade_prs]
+minimum_release_age = "7d"
+
+# `mise run upstream:update` updates the excluded tools: each has to have the
+# version of its submodule in .gitmodules, which upstream:check verifies.
+[upgrade_prs.groups.tools]
+tools = ["*"]
+exclude_tools = ["pipx:pyflakes", "shellcheck", "zizmor"]
+bump = true
+automerge = true
+
+# Waits for review: the docs:wasm task pins the wasm-bindgen command, which has to
+# have the version of the crate.
+[upgrade_prs.groups.wasm-bindgen]
+cargo = ["wasm-bindgen"]
+bump = true
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+automerge = true
+
+[upgrade_prs.groups.docs]
+dir = "docs"
+npm = ["*"]
+bump = true
+breaking = "separate"
+automerge = true
+
+[upgrade_prs.groups.github-actions]
+github-actions = ["*"]
+bump = true
+breaking = "separate"
+automerge = true
 
 [wrappers.cargo]
 command = "mbx"
