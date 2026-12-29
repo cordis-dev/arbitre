@@ -1,10 +1,11 @@
 //! The port of rule_workflow_run.go: the workflow names at `workflows:` of a `workflow_run` event.
 
 use arbitre_core::gofmt::{go_quote, go_to_lower};
+use arbitre_workflow::action::GITHUB_WORKFLOWS_DIR;
 use arbitre_workflow::ast::{Event, Workflow};
 
 use super::untrusted::rule_enabled;
-use super::untrusted::siblings::SiblingWorkflows;
+use super::untrusted::siblings::{SiblingWorkflows, runs_on_github};
 use crate::pass::{Pass, VisitResult};
 use crate::rule::{ActionScope, Rule, RuleBase, RuleFactory};
 
@@ -18,13 +19,14 @@ pub struct RuleWorkflowRun {
 
 impl RuleWorkflowRun {
     /// `NewRuleWorkflowRun`: the root of the project can be `None`. In the case, this rule does nothing.
-    pub fn new(project_root: Option<&str>) -> RuleWorkflowRun {
+    /// `workflow_dirs` are the directories of the workflows which the file can wait for.
+    pub fn new(project_root: Option<&str>, workflow_dirs: &'static [&'static str]) -> RuleWorkflowRun {
         RuleWorkflowRun {
             base: RuleBase::new(
                 "workflow-run",
                 "Checks workflow names at \"workflows:\" of \"workflow_run\" event exist in the repository",
             ),
-            siblings: SiblingWorkflows::new(project_root),
+            siblings: SiblingWorkflows::new(project_root, workflow_dirs),
         }
     }
 }
@@ -80,7 +82,13 @@ pub static FACTORY: RuleFactory = RuleFactory {
     ids: &["workflow-run-names"],
     action: ActionScope::NotApplicable,
     action_except: &[],
-    new: |env| vec![Box::new(RuleWorkflowRun::new(env.project_root))],
+    new: |env| {
+        // GitHub does not know the workflows of Depot, so a workflow which GitHub runs cannot wait for one
+        const GITHUB: &[&str] = &[GITHUB_WORKFLOWS_DIR];
+        let on_github = runs_on_github(env.project_root, env.path, env.cwd);
+        let dirs = if on_github { GITHUB } else { env.workflow_dirs() };
+        vec![Box::new(RuleWorkflowRun::new(env.project_root, dirs))]
+    },
 };
 
 #[cfg(test)]
@@ -97,7 +105,7 @@ mod tests {
             "on:\n  workflow_run:\n    workflows: [x]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n",
         );
         assert!(errs.is_empty(), "{errs:?}");
-        let mut r = RuleWorkflowRun::new(None);
+        let mut r = RuleWorkflowRun::new(None, &[GITHUB_WORKFLOWS_DIR]);
         r.base.set_config(Arc::new(arbitre_config::Config::default()));
         let mut v = Visitor::new();
         v.add_pass(&mut r);

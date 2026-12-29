@@ -15,6 +15,7 @@ use arbitre_core::{Error, NoFix, NoFixCode};
 use arbitre_dependabot::actions_lock::{
     ACTIONS_LOCK_PATH, ACTIONS_LOCK_VERSIONS, ActionsLock, LockDependency, LockState, is_lock_commit, lock_commit_hex,
 };
+use arbitre_workflow::action::DEPOT_WORKFLOWS_DIR;
 use arbitre_workflow::ast::{Exec, ExecAction, Step, Workflow, walk_steps};
 use arbitre_workflow::comments::CommentIndex;
 use arbitre_workflow::graph::{CallGraph, NodeKind, local_target};
@@ -70,26 +71,33 @@ pub fn workflow_key_of(root: &str, file: &str) -> String {
 pub struct LockScope {
     pub lock: Arc<ActionsLock>,
     pub keys: Vec<String>,
+    /// Workflows that Depot runs were left out of `keys`: the lock file does not cover every run of the file.
+    pub depot: bool,
 }
 
 /// `RuleEnv.lockScope`.
 pub fn lock_scope(env: &RuleEnv<'_>) -> Option<LockScope> {
     let root = env.project_root?;
     let lock = env.actions_lock.as_ref().filter(|l| l.usable())?;
-    let keys = if env.action {
+    let mut keys = if env.action {
         env.lock_workflows.clone()
     } else {
         let p = if gopath::is_abs(env.path) { env.path.to_string() } else { gopath::join(&[env.cwd, env.path]) };
         let k = workflow_key_of(root, &gopath::abs(&p));
         if k.is_empty() { Vec::new() } else { vec![k] }
     };
+    // The lock file is GitHub's: it has nothing to say about the workflows which Depot runs
+    let all = keys.len();
+    keys.retain(|k| !k.strip_prefix(DEPOT_WORKFLOWS_DIR).is_some_and(|r| r.starts_with('/')));
     if keys.is_empty() {
         return None;
     }
-    Some(LockScope { lock: lock.clone(), keys })
+    let depot = keys.len() < all;
+    Some(LockScope { lock: lock.clone(), keys, depot })
 }
 
-/// `workflowLock`: the lock file as it holds the file being linted to itself: every workflow of the scope is listed.
+/// `workflowLock`: the lock file as it holds the file being linted to itself: every workflow of the scope is
+/// listed, and Depot runs none.
 pub struct WorkflowLock {
     lock: Arc<ActionsLock>,
     keys: Vec<String>,
@@ -99,7 +107,7 @@ impl WorkflowLock {
     /// `RuleEnv.workflowLock`: `None` when there is nothing to apply.
     pub fn of(env: &RuleEnv<'_>) -> Option<WorkflowLock> {
         let sc = lock_scope(env)?;
-        if !sc.keys.iter().all(|k| sc.lock.lists_workflow(k)) {
+        if sc.depot || !sc.keys.iter().all(|k| sc.lock.lists_workflow(k)) {
             return None;
         }
         Some(WorkflowLock { lock: sc.lock, keys: sc.keys })
