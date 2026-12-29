@@ -22,8 +22,14 @@ pub struct RuleParallelSteps {
     /// The steps which are direct children of a `parallel` group, by address. Their references are not checked: the
     /// error that they are not allowed there stands on its own.
     in_parallel: HashSet<usize>,
+    /// The steps which are direct children of a `sequential` step of Depot CI, by address.
+    in_sequence: HashSet<usize>,
     /// The IDs (lower-cased) of the literal `background: true` steps which no `wait` or `wait-all` step covered yet.
     pending: HashSet<String>,
+    /// The steps in a group, by address, whose reads `check_pending` checked along with the group.
+    checked: HashSet<usize>,
+    /// The IDs in `pending` which a branch beside the current one started. A `wait-all` may run before they start.
+    beside: HashSet<String>,
 }
 
 impl RuleParallelSteps {
@@ -35,8 +41,52 @@ impl RuleParallelSteps {
             ),
             background: HashSet::new(),
             in_parallel: HashSet::new(),
+            in_sequence: HashSet::new(),
             pending: HashSet::new(),
+            checked: HashSet::new(),
+            beside: HashSet::new(),
         }
+    }
+
+    /// Checks the reads of the step and of the steps in it, and follows which background steps are pending. The
+    /// branches of a `parallel` group run beside each other, so what a sequence waits for is done for its own later
+    /// steps and for the steps after the group, but not for the other branches. A `wait-all` in it does not count for
+    /// what the other branches start; a `wait` which names the step does.
+    fn check_pending(&mut self, n: &Step) {
+        self.check_pending_reads(n);
+        if let Some(Exec::Wait(e)) = &n.exec {
+            if e.all {
+                let beside = &self.beside;
+                self.pending.retain(|id| beside.contains(id));
+            }
+            for name in e.names.iter().flatten() {
+                self.pending.remove(&go_to_lower(&name.value));
+            }
+        }
+        if let Some(id) = &n.id
+            && !id.contains_expression()
+            && n.background.as_ref().is_some_and(|b| b.expression.is_none() && b.value)
+        {
+            self.pending.insert(go_to_lower(&id.value));
+        }
+        let Some(Exec::Parallel(group)) = &n.exec else { return };
+        let start = self.pending.clone();
+        let mut waited = HashSet::new();
+        for c in group.steps.iter().flatten() {
+            self.checked.insert(c as *const Step as usize);
+            if !group.sequential && matches!(&c.exec, Some(Exec::Parallel(e)) if e.sequential) {
+                let before = self.pending.clone();
+                let beside = self.beside.clone();
+                self.beside.extend(before.difference(&start).cloned());
+                self.check_pending(c);
+                self.beside = beside;
+                waited.extend(before.difference(&self.pending).cloned());
+                self.pending.extend(before);
+            } else {
+                self.check_pending(c);
+            }
+        }
+        self.pending.retain(|id| !waited.contains(id));
     }
 
     /// `checkPendingReads`: the expressions of the step which read the outputs, the outcome or the conclusion of a
@@ -99,6 +149,13 @@ impl RuleParallelSteps {
         if let Some(b) = &n.background {
             check(b.expression.as_ref(), false);
         }
+        if let Some(r) = &n.retry {
+            check(r.retries.as_ref().and_then(|i| i.expression.as_ref()), false);
+            check(r.backoff.as_ref(), false);
+            for f in [&r.delay_seconds, &r.max_delay_seconds].into_iter().flatten() {
+                check(f.expression.as_ref(), false);
+            }
+        }
         match &n.exec {
             Some(Exec::Run(e)) => {
                 check(e.run.as_ref(), false);
@@ -117,6 +174,7 @@ impl RuleParallelSteps {
                     check(Some(&i.value), false);
                 }
             }
+            Some(Exec::Parallel(e)) => check(e.fail_fast.as_ref().and_then(|b| b.expression.as_ref()), false),
             _ => {}
         }
     }
@@ -139,14 +197,34 @@ impl RuleParallelSteps {
                     s.pos,
                     "\"cancel\" step is not allowed inside a \"parallel\" group",
                 ),
-                Some(Exec::Parallel(_)) => self.base.report_id(
-                    "invalid-parallel-step",
-                    s.pos,
-                    "\"parallel\" step cannot be nested in another \"parallel\" step",
-                ),
+                Some(Exec::Parallel(e)) if e.sequential => {
+                    self.check_sequence_in_parallel(e.steps.as_deref().unwrap_or_default());
+                }
+                Some(Exec::Parallel(_)) => self.report_nested(s),
                 _ => {}
             }
         }
+    }
+
+    /// Reports the `parallel` groups in a sequence of a `parallel` group. Depot CI allows `sequential` in `parallel`, but
+    /// no `parallel` in another one: https://depot.dev/docs/ci/how-to-guides/parallel-steps
+    fn check_sequence_in_parallel(&mut self, steps: &[Step]) {
+        for s in steps {
+            let Some(Exec::Parallel(e)) = &s.exec else { continue };
+            if e.sequential {
+                self.check_sequence_in_parallel(e.steps.as_deref().unwrap_or_default());
+            } else {
+                self.report_nested(s);
+            }
+        }
+    }
+
+    fn report_nested(&mut self, s: &Step) {
+        self.base.report_id(
+            "invalid-parallel-step",
+            s.pos,
+            "\"parallel\" step cannot be nested in another \"parallel\" step",
+        );
     }
 
     fn check_ref(&mut self, r: Option<&Str>) {
@@ -183,20 +261,28 @@ impl Pass for RuleParallelSteps {
     fn visit_job_pre(&mut self, _n: &Job) -> VisitResult {
         self.background.clear();
         self.in_parallel.clear();
+        self.in_sequence.clear();
         self.pending.clear();
+        self.checked.clear();
+        self.beside.clear();
         Ok(())
     }
 
     fn visit_job_post(&mut self, _n: &Job) -> VisitResult {
         self.background.clear();
         self.in_parallel.clear();
+        self.in_sequence.clear();
         self.pending.clear();
+        self.checked.clear();
+        self.beside.clear();
         Ok(())
     }
 
     fn visit_step(&mut self, n: &Step) -> VisitResult {
         let inside_parallel = self.in_parallel.contains(&(n as *const Step as usize));
-        self.check_pending_reads(n);
+        if !self.checked.contains(&(n as *const Step as usize)) {
+            self.check_pending(n);
+        }
         match &n.exec {
             Some(Exec::Wait(e)) => {
                 if !inside_parallel {
@@ -204,17 +290,21 @@ impl Pass for RuleParallelSteps {
                         self.check_ref(Some(name));
                     }
                 }
-                if e.all {
-                    self.pending.clear();
-                }
-                for name in e.names.iter().flatten() {
-                    self.pending.remove(&go_to_lower(&name.value));
-                }
             }
             Some(Exec::Cancel(e)) => {
                 if !inside_parallel {
                     self.check_ref(e.name.as_ref());
                 }
+            }
+            Some(Exec::Parallel(e)) if e.sequential => {
+                if !inside_parallel && !self.in_sequence.contains(&(n as *const Step as usize)) {
+                    self.base.report_id(
+                        "invalid-parallel-step",
+                        n.pos,
+                        "\"sequential\" step is only allowed inside a \"parallel\" group. the steps of a job run in sequence already",
+                    );
+                }
+                self.in_sequence.extend(e.steps.iter().flatten().map(|s| s as *const Step as usize));
             }
             Some(Exec::Parallel(e)) => self.check_parallel_children(e.steps.as_deref().unwrap_or_default()),
             _ => {}
@@ -225,9 +315,6 @@ impl Pass for RuleParallelSteps {
             && is_background_step(n)
         {
             self.background.insert(go_to_lower(&id.value));
-            if n.background.as_ref().is_some_and(|b| b.expression.is_none()) {
-                self.pending.insert(go_to_lower(&id.value));
-            }
         }
         Ok(())
     }
