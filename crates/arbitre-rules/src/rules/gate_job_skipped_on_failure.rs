@@ -11,8 +11,10 @@ use super::triggers_util::rule_enabled;
 use crate::pass::{Pass, VisitResult};
 use crate::rule::{ActionScope, Rule, RuleBase, RuleFactory};
 use crate::support::refs::{
-    ExprRef, RefParent, calls_status_function, collect_expr_refs, condition_exprs, job_refs, ref_covers,
+    ExprRef, RefParent, calls_status_function, collect_expr_refs, condition_exprs, expr_refs, group_value_refs,
+    job_refs, ref_covers,
 };
+use crate::support::walk::walk_job_strings;
 
 const ID: &str = "gate-job-skipped-on-failure";
 
@@ -81,6 +83,23 @@ fn is_success_comparison(r: &ExprRef) -> bool {
     compared_string(r).is_some_and(|(kind, s)| kind == CompareOpKind::Eq && go_equal_fold(s, "success"))
 }
 
+/// The job passes the whole `needs` to a reusable workflow for the outputs in it, not to have the results checked.
+fn passes_needs_for_outputs(n: &Job, refs: &[ExprRef]) -> bool {
+    n.workflow_call.is_some()
+        && refs.iter().any(|r| r.chain.len() > 2 && ref_covers(&r.chain, &["needs", "*", "outputs"]))
+        && !tests_whole_needs(n)
+}
+
+/// A string of the job tests the whole `needs` (`contains(toJSON(needs), 'failure')`) and does not pass it on.
+fn tests_whole_needs(n: &Job) -> bool {
+    let mut tests = false;
+    walk_job_strings(n, &mut |s| {
+        tests |= expr_refs(s).0.iter().any(|r| r.chain == ["needs"])
+            && !group_value_refs(s).iter().any(|chain| *chain == ["needs"]);
+    });
+    tests
+}
+
 impl Pass for RuleGateJobSkippedOnFailure {
     fn visit_workflow_pre(&mut self, n: &Workflow) -> VisitResult {
         self.continue_on_error = n
@@ -118,7 +137,11 @@ impl Pass for RuleGateJobSkippedOnFailure {
         // failure is what its author wants, so only a condition that expects a failure or a cancellation is a gate.
         let mut body = n.clone();
         body.if_ = None;
-        let mut read = first_result_read(&job_refs(&body).refs, false);
+        let mut refs = job_refs(&body).refs;
+        if passes_needs_for_outputs(&body, &refs) {
+            refs.retain(|r| r.chain != ["needs"]);
+        }
+        let mut read = first_result_read(&refs, false);
         if read.is_none() && n.if_.is_some() {
             let mut if_refs = Vec::new();
             for e in &cond {

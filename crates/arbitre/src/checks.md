@@ -3176,6 +3176,8 @@ concurrency:
 
 The rule `gate-job-skipped-on-failure` (in the `default` profile, level `error`) reports a job that has `needs` and reads the result of the jobs it needs, but whose own `if:` has no status check function. GitHub adds an implicit `success()` to such a job, so it is **skipped** when a needed job fails, is cancelled or is skipped. The gate never sees a failure, and a skipped job counts as passing for a required status check, so the failure goes through the gate.
 
+A job that calls a reusable workflow and reads `needs.<job_id>.outputs` is not reported for also passing the whole `needs` to it (`toJSON(needs)`), because it passes the outputs on and does not check the results.
+
 Example input:
 
 ```yaml

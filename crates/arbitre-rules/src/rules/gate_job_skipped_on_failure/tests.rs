@@ -5,6 +5,9 @@ use crate::rules::triggers_test::{config, lint};
 fn gate_job_skipped_on_failure() {
     let head = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    outputs:\n      v: ${{ steps.s.outputs.v }}\n    steps:\n      - id: s\n        run: echo \"v=1\" >> $GITHUB_OUTPUT\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n";
     let gate = |job: &str| [head, "  final:\n    needs: [a, b]\n    runs-on: ubuntu-latest\n", job].concat();
+    let call = |with: &str| {
+        [head, "  call:\n    needs: [a, b]\n    uses: ./.github/workflows/x.yml\n    with:\n", with].concat()
+    };
     let tests: &[(&str, &str, &[&str])] = &[
         ("result in a step", &gate("    steps:\n      - run: test \"${{ contains(needs.*.result, 'failure') }}\" = false\n"), &["14"]),
         ("result in env", &gate("    steps:\n      - run: echo\n        env:\n          R: ${{ needs.a.result }}\n"), &["14"]),
@@ -19,6 +22,11 @@ fn gate_job_skipped_on_failure() {
         ("a condition that expects a cancellation", &gate("    if: needs.a.result == 'cancelled'\n    steps:\n      - run: echo\n"), &["17"]),
         ("step always does not run the job", &gate("    steps:\n      - run: echo\n        if: always() && needs.a.result == 'failure'\n"), &["14"]),
         ("job output of a reusable workflow call", &[head, "  call:\n    needs: a\n    uses: ./.github/workflows/x.yml\n    with:\n      ok: ${{ needs.a.result }}\n"].concat(), &["14"]),
+        ("whole needs passed to a reusable workflow", &call("      needs: ${{ toJSON(needs) }}\n"), &["14"]),
+        ("whole needs passed to a reusable workflow for the outputs", &call("      needs: ${{ toJSON(needs) }}\n      v: ${{ needs.a.outputs.v }}\n"), &[]),
+        ("whole needs tested for a reusable workflow that gets outputs", &call("      failed: ${{ contains(toJSON(needs), 'failure') }}\n      v: ${{ needs.a.outputs.v }}\n"), &["14"]),
+        ("result and outputs passed to a reusable workflow", &call("      ok: ${{ needs.a.result }}\n      v: ${{ needs.a.outputs.v }}\n"), &["14"]),
+        ("whole needs and outputs in a step", &gate("    steps:\n      - uses: re-actors/alls-green@release/v1\n        with:\n          jobs: ${{ toJSON(needs) }}\n          allowed-skips: ${{ needs.a.outputs.v }}\n"), &["14"]),
         ("publish after success or skipped", &gate("    if: needs.a.result == 'success' && (needs.b.result == 'success' || needs.b.result == 'skipped')\n    environment: npm\n    steps:\n      - run: npm publish\n"), &[]),
         ("cleanup after not skipped", &gate("    if: success() && needs.a.result != 'skipped'\n    steps:\n      - run: echo\n"), &[]),
         ("not failed", &gate("    if: needs.a.result != 'failure'\n    steps:\n      - run: echo\n"), &[]),
